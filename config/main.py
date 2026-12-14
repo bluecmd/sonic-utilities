@@ -5807,59 +5807,50 @@ def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load
     if not _validate_interface_mode(ctx, breakout_cfg_file, interface_name, mode, cur_brkout_mode):
         raise click.Abort()
 
-    """ Interface Deletion Logic """
-    # Get list of interfaces to be deleted
     del_ports = get_child_ports(interface_name, cur_brkout_mode, breakout_cfg_file)
-    del_intf_dict = {intf: del_ports[intf]["speed"] for intf in del_ports}
-
-    if del_intf_dict:
-        click.echo("\nPorts to be deleted : \n {}".format(json.dumps(del_intf_dict, indent=4)))
-    else:
+    if not del_ports:
         click.secho("[ERROR] del_intf_dict is None! No interfaces are there to be deleted", fg='red')
         raise click.Abort()
 
-    """ Interface Addition Logic """
-    # Get list of interfaces to be added
     add_ports = get_child_ports(interface_name, target_brkout_mode, breakout_cfg_file)
-    add_intf_dict = {intf: add_ports[intf]["speed"] for intf in add_ports}
-
-    if add_intf_dict:
-        click.echo("Ports to be added : \n {}".format(json.dumps(add_intf_dict, indent=4)))
-    else:
+    if not add_ports:
         click.secho("[ERROR] port_dict is None!", fg='red')
         raise click.Abort()
 
-    # validate all del_ports before calling breakOutPort
-    for intf in del_intf_dict.keys():
-        if not interface_name_is_valid(config_db, intf):
-            click.secho("[ERROR] Interface name {} is invalid".format(intf))
-            raise click.Abort()
+    update_ports = True
+    if not load_predefined_config and del_ports == add_ports:
+        live_ports = config_db.get_table('PORT')
+        update_ports = any(
+            live_ports.get(port, {}).get(field) != value
+            for port, fields in add_ports.items()
+            for field, value in fields.items()
+        )
 
-    port_dict = {}
-    for intf in add_intf_dict:
-        if intf in add_ports:
-            port_dict[intf] = add_ports[intf]
+    if update_ports:
+        del_intf_dict = {intf: fields["speed"] for intf, fields in del_ports.items()}
+        add_intf_dict = {intf: fields["speed"] for intf, fields in add_ports.items()}
+        click.echo("\nPorts to be deleted : \n {}".format(json.dumps(del_intf_dict, indent=4)))
+        click.echo("\nPorts to be added : \n {}".format(json.dumps(add_intf_dict, indent=4)))
 
-    # writing JSON object
-    with open('new_port_config.json', 'w') as f:
-        json.dump(port_dict, f, indent=4)
+        for intf in del_ports:
+            if not interface_name_is_valid(config_db, intf):
+                click.secho("[ERROR] Interface name {} is invalid".format(intf))
+                raise click.Abort()
 
-    # Start Iteration with Dy Port BreakOut Config Mgmt
+        with open('new_port_config.json', 'w') as f:
+            json.dump(add_ports, f, indent=4)
+
     try:
-        """ Load config for the commands which are capable of change in config DB """
-        cm = load_ConfigMgmt(verbose)
+        if update_ports:
+            cm = load_ConfigMgmt(verbose)
+            final_delPorts = list(del_ports)
+            breakout_warnUser_extraTables(cm, final_delPorts, confirm=True)
 
-        """ Delete all ports if forced else print dependencies using ConfigMgmt API """
-        final_delPorts = [intf for intf in del_intf_dict]
-        """ Warn user if tables without yang models exist and have final_delPorts """
-        breakout_warnUser_extraTables(cm, final_delPorts, confirm=True)
-
-        # Create a dictionary containing all the added ports with its capabilities like alias, lanes, speed etc.
-        portJson = dict(); portJson['PORT'] = port_dict
-
-        # breakout_Ports will abort operation on failure, So no need to check return
-        breakout_Ports(cm, delPorts=final_delPorts, portJson=portJson, force=force_remove_dependencies,
-                       loadDefConfig=load_predefined_config, verbose=verbose)
+            # breakout_Ports aborts on failure.
+            breakout_Ports(cm, delPorts=final_delPorts, portJson={'PORT': add_ports},
+                           force=force_remove_dependencies, loadDefConfig=load_predefined_config, verbose=verbose)
+        else:
+            click.echo("The existing port configuration matches the target mode. Updating the breakout mode only.")
 
         # Set Current Breakout mode in config DB
         brkout_cfg_keys = config_db.get_keys('BREAKOUT_CFG')

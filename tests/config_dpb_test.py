@@ -65,6 +65,71 @@ BRKOUT_CFG_FILE_JSON = {
     }
 }
 
+
+@pytest.mark.parametrize(
+    "current_mode,target_mode,live_speed,load_predefined,expect_port_update",
+    [
+        ("1x100G[40G]", "1x100G", "100000", False, False),
+        ("1x100G", "1x100G[40G]", "100000", False, False),
+        ("1x100G[40G]", "1x100G", "40000", False, True),
+        ("1x100G[40G]", "1x100G", "100000", True, True),
+        ("1x100G[40G]", "2x50G", "100000", False, True),
+    ],
+)
+def test_breakout_preserves_equivalent_live_ports(
+    monkeypatch, tmp_path, current_mode, target_mode, live_speed, load_predefined, expect_port_update
+):
+    interface = "Ethernet0"
+    configuration = {
+        "interfaces": {
+            interface: {
+                "index": "1,1,1,1",
+                "lanes": "65,66,67,68",
+                "breakout_modes": {
+                    "1x100G[40G]": ["Eth1"],
+                    "1x100G": ["Eth1"],
+                    "2x50G": ["Eth1/1", "Eth1/3"],
+                },
+            },
+        },
+    }
+    platform = tmp_path / "platform.json"
+    platform.write_text(json.dumps(configuration))
+    ports = config.get_child_ports(interface, current_mode, str(platform))
+    ports[interface].update(speed=live_speed, admin_status="up", fec="rs")
+    before = json.loads(json.dumps(ports))
+    tables = {"PORT": ports, "BREAKOUT_CFG": {interface: {"brkout_mode": current_mode}}}
+    db = mock.Mock()
+    db.get_table.side_effect = tables.__getitem__
+    db.get_keys.side_effect = lambda name: tables[name].keys()
+    apply_ports = mock.Mock()
+    load_config = mock.Mock()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "ValidatedConfigDBConnector", lambda connector: connector)
+    monkeypatch.setattr(config.device_info, "get_path_to_port_config_file", lambda: str(platform))
+    monkeypatch.setattr(config, "interface_name_is_valid", lambda connector, name: name in ports)
+    monkeypatch.setattr(config, "load_ConfigMgmt", load_config)
+    monkeypatch.setattr(config, "breakout_warnUser_extraTables", mock.Mock())
+    monkeypatch.setattr(config, "breakout_Ports", apply_ports)
+
+    args = [interface, target_mode, "-y", "-f"]
+    if load_predefined:
+        args.append("-l")
+    command = config.config.commands["interface"].commands["breakout"]
+    result = CliRunner().invoke(command, args, obj={"config_db": db})
+
+    assert result.exit_code == 0, result.output
+    db.set_entry.assert_called_once_with("BREAKOUT_CFG", interface, {"brkout_mode": target_mode})
+    assert ports == before
+    if expect_port_update:
+        apply_ports.assert_called_once()
+        load_config.assert_called_once()
+    else:
+        apply_ports.assert_not_called()
+        load_config.assert_not_called()
+        assert not (tmp_path / "new_port_config.json").exists()
+
+
 # Default Parameter
 PREFIX = "Ethernet"
 SPEED_LANE_MAP = {
